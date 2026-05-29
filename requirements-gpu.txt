@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# NVIDIA CUDA 12 runtime libraries for faster-whisper/CTranslate2 GPU inference on Windows.
+# These packages are large, but avoid manually copying DLLs into the project.
+nvidia-cuda-runtime-cu12>=12
+nvidia-cublas-cu12>=12
+nvidia-cuda-nvrtc-cu12>=12
+nvidia-cudnn-cu12>=9,<10
