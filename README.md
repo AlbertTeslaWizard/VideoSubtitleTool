@@ -58,7 +58,7 @@ English:
 克隆项目并进入目录：
 
 ```powershell
-git clone <your-repo-url>
+git clone [<your-repo-url>](https://github.com/AlbertTeslaWizard/VideoSubtitleTool.git)
 cd video_subtitle_tool
 ```
 
