@@ -6,7 +6,17 @@ from .srt import Segment
 BATCH_SIZE = 15
 MAX_RETRIES = 3
 
-TRANSLATE_PROMPT = """将以下日语字幕逐行翻译成中文。
+LANGUAGE_LABELS = {
+    "ja": "日语",
+    "zh": "中文",
+    "en": "英语",
+    "ko": "韩语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+}
+
+TRANSLATE_PROMPT_TEMPLATE = """将以下{source_language}字幕逐行翻译成{target_language}。
 
 要求：
 - 保持编号和 ||| 分隔符格式不变
@@ -21,6 +31,8 @@ TRANSLATE_PROMPT = """将以下日语字幕逐行翻译成中文。
 def translate(
     segments: list[Segment],
     api_key: str,
+    source_language: str = "ja",
+    target_language: str = "zh",
     progress_callback=None,
 ) -> list[Segment]:
     from openai import OpenAI
@@ -39,9 +51,11 @@ def translate(
     batches = _make_batches(text_segments)
     translated_count = 0
 
+    source_label = _language_label(source_language)
+    target_label = _language_label(target_language)
     for batch in batches:
-        prompt = _build_prompt(batch)
-        result = _call_with_retry(client, prompt)
+        prompt = _build_prompt(batch, source_label, target_label)
+        result = _call_with_retry(client, prompt, source_label, target_label)
 
         for s, zh_text in zip(batch, result):
             s.text_zh = zh_text
@@ -63,21 +77,43 @@ def _make_batches(segments: list[Segment]) -> list[list[Segment]]:
     return batches
 
 
-def _build_prompt(batch: list[Segment]) -> str:
+def _language_label(language: str) -> str:
+    return LANGUAGE_LABELS.get(language, language)
+
+
+def _build_prompt(
+    batch: list[Segment],
+    source_language: str,
+    target_language: str,
+) -> str:
     lines = []
     for i, seg in enumerate(batch):
         lines.append(f"{i}|||{seg.text}")
-    return TRANSLATE_PROMPT + "\n".join(lines)
+    return TRANSLATE_PROMPT_TEMPLATE.format(
+        source_language=source_language,
+        target_language=target_language,
+    ) + "\n".join(lines)
 
 
-def _call_with_retry(client, prompt: str) -> list[str]:
+def _call_with_retry(
+    client,
+    prompt: str,
+    source_language: str,
+    target_language: str,
+) -> list[str]:
     last_error = None
     for attempt in range(MAX_RETRIES):
         try:
             resp = client.chat.completions.create(
                 model="deepseek-chat",
                 messages=[
-                    {"role": "system", "content": "你是一个专业的日→中字幕翻译器。严格按格式输出，不添加任何多余内容。"},
+                    {
+                        "role": "system",
+                        "content": (
+                            f"你是一个专业的{source_language}→{target_language}"
+                            "字幕翻译器。严格按格式输出，不添加任何多余内容。"
+                        ),
+                    },
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.3,

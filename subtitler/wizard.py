@@ -2,17 +2,19 @@ import os
 import sys
 from pathlib import Path
 
-from .extractor import extract_audio, get_video_info
+from .extractor import extract_audio, get_video_info, get_video_size
 from .transcriber import transcribe
 from .translator import translate
 from .srt import (
+    RealtimeSrtWriter,
     SUBTITLE_COLOR_CHOICES,
     SUBTITLE_COLOR_LABELS,
     burn_output_suffix,
+    parse_srt,
     write_burn_subtitles,
     write_srt,
 )
-from .embedder import embed_soft, embed_hard
+from .embedder import embed_hard
 from .progress import PipelineProgress
 
 WHISPER_MODELS = {
@@ -281,9 +283,65 @@ def _choose_subtitle_color(label: str) -> str:
         print(f"  [!] 请输入 1-{len(COLOR_OPTIONS)}")
 
 
+def _choose_reuse_input(
+    video_path: str,
+    output_dir: str,
+    src_lang_code: str,
+) -> tuple[str, Path | None]:
+    video_name = Path(video_path).stem
+    output = Path(output_dir)
+    source_srt = output / f"{video_name}_{src_lang_code}.srt"
+    audio = output / f"{video_name}_audio.wav"
+
+    options = []
+    if source_srt.exists():
+        options.append(("source_srt", source_srt, "复用原文 SRT，跳过音频提取和语音识别"))
+    if audio.exists():
+        options.append(("audio", audio, "复用已有音频，跳过音频提取"))
+
+    if not options:
+        return "none", None
+
+    print()
+    print("  ? 检测到可复用的中间文件:")
+    for index, (_, path, desc) in enumerate(options, 1):
+        print(f"    {index}. {desc}")
+        print(f"       {path}")
+    rerun_index = len(options) + 1
+    print(f"    {rerun_index}. 重新从视频开始处理")
+    print()
+
+    while True:
+        choice = input(f"  输入数字 (1-{rerun_index}) [1]: ").strip()
+        if not choice:
+            return options[0][0], options[0][1]
+        if choice.isdigit():
+            index = int(choice)
+            if 1 <= index <= len(options):
+                return options[index - 1][0], options[index - 1][1]
+            if index == rerun_index:
+                return "none", None
+        print(f"  [!] 请输入 1-{rerun_index}")
+
+
+def _reuse_label(reuse_kind: str, reuse_path: Path | None) -> str:
+    if reuse_kind == "source_srt":
+        return f"复用原文 SRT: {Path(reuse_path).name}"
+    if reuse_kind == "audio":
+        return f"复用音频: {Path(reuse_path).name}"
+    return "重新处理"
+
+
+def _same_path(left: str | Path | None, right: str | Path) -> bool:
+    if left is None:
+        return False
+    return Path(left).resolve() == Path(right).resolve()
+
+
 def _confirm(video_path: str, src_lang: str, tgt_lang: str,
              model: str, device: str, mode: str, output_dir: str,
-             burn_content: str, source_color: str, target_color: str) -> bool:
+             burn_content: str, source_color: str, target_color: str,
+             reuse_kind: str = "none", reuse_path: Path | None = None) -> bool:
     mode_label = {"srt_only": "仅 SRT 字幕文件", "hard_only": "烧录硬字幕", "both": "SRT + 硬字幕"}[mode]
     print()
     print("  ┌" + "─" * 45 + "┐")
@@ -291,6 +349,7 @@ def _confirm(video_path: str, src_lang: str, tgt_lang: str,
     print(f"  │ 语言: {src_lang} → {tgt_lang}")
     print(f"  │ 识别模型: {model}")
     print(f"  │ 推理设备: {device}")
+    print(f"  │ 处理来源: {_reuse_label(reuse_kind, reuse_path)[:35]}")
     print(f"  │ 字幕方式: {mode_label}")
     if mode in ("hard_only", "both"):
         print(f"  │ 烧录内容: {BURN_CONTENT_LABELS[burn_content]}")
@@ -334,6 +393,7 @@ def run():
 
     # Step 8: Output directory
     output_dir = _prompt("输出目录", "./output")
+    reuse_kind, reuse_path = _choose_reuse_input(video_path, output_dir, src_lang_code)
 
     # Step 9: Confirm
     if not _confirm(
@@ -347,6 +407,8 @@ def run():
         burn_content,
         source_color,
         target_color,
+        reuse_kind,
+        reuse_path,
     ):
         print("\n  (bye) 已取消\n")
         return
@@ -364,40 +426,79 @@ def run():
         burn_content,
         source_color,
         target_color,
+        reuse_kind,
+        reuse_path,
     )
 
 
 def _run_pipeline(video_path: str, api_key: str, model_size: str,
                   src_lang_code: str, tgt_lang_code: str, device: str,
                   mode: str, output_dir: str, burn_content: str,
-                  source_color: str, target_color: str):
+                  source_color: str, target_color: str,
+                  reuse_kind: str = "none", reuse_path: Path | None = None):
     video_name = Path(video_path).stem
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    srt_path = f"{output_dir}/{video_name}.srt"
+    src_srt_path = f"{output_dir}/{video_name}_{src_lang_code}.srt"
 
-    # 1. Extract audio
-    print("\n  [1/4] 正在提取音频...")
-    try:
-        audio_path = extract_audio(video_path, output_dir)
-        print(f"  [OK] 音频已提取")
-    except RuntimeError as e:
-        print(f"\n  [X] {e}\n")
-        return
+    if reuse_kind == "source_srt":
+        print(f"\n  [1/4] 正在读取已有原文 SRT...")
+        try:
+            segments = parse_srt(str(reuse_path))
+        except Exception as e:
+            print(f"\n  [X] 原文 SRT 读取失败: {e}\n")
+            return
+        if not segments:
+            print(f"\n  [X] 原文 SRT 没有可翻译的字幕段: {reuse_path}\n")
+            return
+        print(f"  [OK] 已读取 {len(segments)} 段，跳过音频提取和语音识别")
+        if not _same_path(reuse_path, src_srt_path):
+            try:
+                write_srt(segments, src_srt_path, use_zh=False)
+                print(f"  [OK] 原文 SRT 字幕: {src_srt_path}")
+            except Exception as e:
+                print(f"\n  [X] 原文字幕写入失败: {e}\n")
+                return
+    else:
+        if reuse_kind == "audio":
+            audio_path = Path(reuse_path)
+            print(f"\n  [1/4] 使用已有音频: {audio_path}")
+        else:
+            print("\n  [1/4] 正在提取音频...")
+            try:
+                audio_path = extract_audio(video_path, output_dir)
+                print(f"  [OK] 音频已提取")
+            except RuntimeError as e:
+                print(f"\n  [X] {e}\n")
+                return
 
-    # 2. Transcribe
-    print(f"\n  [2/4] 正在语音识别 (模型: {model_size})...")
-    print("         首次使用会下载模型，请稍候...")
-    try:
-        with PipelineProgress() as progress:
-            segments = transcribe(
-                str(audio_path),
-                model_size=model_size,
-                language=src_lang_code,
-                progress_callback=progress,
-                device=device,
-            )
-        print(f"  [OK] 识别完成，共 {len(segments)} 段字幕")
-    except Exception as e:
-        print(f"\n  [X] 语音识别失败: {e}\n")
-        return
+        # 2. Transcribe
+        print(f"\n  [2/4] 正在语音识别 (模型: {model_size})...")
+        print("         首次使用会下载模型，请稍候...")
+        print(f"  [*] 原文字幕实时保存: {src_srt_path}")
+        try:
+            with PipelineProgress() as progress:
+                with RealtimeSrtWriter(src_srt_path, use_zh=False) as realtime_srt:
+                    segments = transcribe(
+                        str(audio_path),
+                        model_size=model_size,
+                        language=src_lang_code,
+                        progress_callback=progress,
+                        segment_callback=realtime_srt.write,
+                        device=device,
+                    )
+            print(f"  [OK] 识别完成，共 {len(segments)} 段字幕")
+        except Exception as e:
+            print(f"\n  [X] 语音识别失败: {e}\n")
+            print(f"  [i] 已识别的原文字幕已保留: {src_srt_path}\n")
+            return
+
+        try:
+            write_srt(segments, src_srt_path, use_zh=False)
+            print(f"  [OK] 原文 SRT 字幕: {src_srt_path}")
+        except Exception as e:
+            print(f"\n  [X] 原文字幕写入失败: {e}\n")
+            return
 
     # 3. Translate
     print(f"\n  [3/4] 正在翻译...")
@@ -406,23 +507,21 @@ def _run_pipeline(video_path: str, api_key: str, model_size: str,
             segments = translate(
                 segments,
                 api_key=api_key,
+                source_language=src_lang_code,
+                target_language=tgt_lang_code,
                 progress_callback=progress,
             )
         translated = sum(1 for s in segments if s.text_zh)
         print(f"  [OK] 翻译完成，{translated}/{len(segments)} 段")
     except Exception as e:
         print(f"\n  [X] 翻译失败: {e}\n")
+        print(f"  [i] 原文 SRT 已保留: {src_srt_path}\n")
         return
 
     # 4. Write SRT + Embed
     print(f"\n  [4/4] 正在生成字幕文件...")
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-    srt_path = f"{output_dir}/{video_name}.srt"
-    src_srt_path = f"{output_dir}/{video_name}_{src_lang_code}.srt"
 
     try:
-        write_srt(segments, src_srt_path, use_zh=False)
-        print(f"  [OK] 原文 SRT 字幕: {src_srt_path}")
         write_srt(segments, srt_path, use_zh=True)
         print(f"  [OK] 中文字幕: {srt_path}")
     except Exception as e:
@@ -439,6 +538,7 @@ def _run_pipeline(video_path: str, api_key: str, model_size: str,
                 content=burn_content,
                 source_color=source_color,
                 target_color=target_color,
+                video_size=get_video_size(video_path),
             )
             hard_path = f"{output_dir}/{video_name}_{suffix}.mp4"
             print(f"  [OK] 烧录用字幕: {burn_subtitle_path}")
@@ -446,15 +546,6 @@ def _run_pipeline(video_path: str, api_key: str, model_size: str,
             print(f"  [OK] 硬字幕视频: {hard_path}")
         except Exception as e:
             print(f"\n  [X] 字幕烧录失败: {e}")
-
-    if mode in ("srt_only", "both"):
-        try:
-            soft_path = f"{output_dir}/{video_name}_soft.mp4"
-            embed_soft(video_path, srt_path, soft_path)
-            print(f"  [OK] 软字幕视频: {soft_path}")
-        except Exception as e:
-            print(f"\n  [X] 软字幕嵌入失败: {e}")
-            print("  (仍然可以用 .srt 字幕文件在播放器中手动加载)")
 
     print()
     print("  ═══════════════════════════════════════")
@@ -464,7 +555,5 @@ def _run_pipeline(video_path: str, api_key: str, model_size: str,
     if mode in ("hard_only", "both"):
         suffix = burn_output_suffix(burn_content, src_lang_code, tgt_lang_code)
         print(f"    硬字幕视频:  {output_dir}/{video_name}_{suffix}.mp4")
-    if mode in ("srt_only", "both"):
-        print(f"    软字幕视频:  {output_dir}/{video_name}_soft.mp4")
     print("  ═══════════════════════════════════════")
     print()

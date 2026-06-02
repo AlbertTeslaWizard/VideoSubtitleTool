@@ -64,5 +64,16 @@ def get_video_info(video_path: str) -> dict:
         "size_mb": round(float(fmt.get("size", 0)) / (1024 * 1024), 1),
         "duration": f"{minutes}分{seconds}秒",
         "duration_sec": duration,
+        "width": video_stream.get("width") if video_stream else None,
+        "height": video_stream.get("height") if video_stream else None,
         "resolution": f"{video_stream.get('width', '?')}x{video_stream.get('height', '?')}" if video_stream else "未知",
     }
+
+
+def get_video_size(video_path: str) -> tuple[int, int] | None:
+    info = get_video_info(video_path)
+    width = info.get("width")
+    height = info.get("height")
+    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+        return width, height
+    return None

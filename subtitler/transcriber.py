@@ -214,6 +214,7 @@ def transcribe(
     model_size: str = "medium",
     language: str = "ja",
     progress_callback=None,
+    segment_callback=None,
     device: Optional[str] = None,
     compute_type: Optional[str] = None,
 ) -> list[Segment]:
@@ -229,6 +230,7 @@ def transcribe(
     if registered_dirs:
         print(f"  [*] 已注册 NVIDIA DLL 目录: {len(registered_dirs)} 个")
 
+    callback_error = None
     try:
         from faster_whisper import WhisperModel
 
@@ -244,11 +246,18 @@ def transcribe(
 
         segments = []
         for seg in segments_raw:
-            segments.append(Segment(
+            segment = Segment(
                 start=seg.start,
                 end=seg.end,
                 text=seg.text.strip(),
-            ))
+            )
+            segments.append(segment)
+            if segment_callback:
+                try:
+                    segment_callback(segment, len(segments))
+                except Exception as e:
+                    callback_error = e
+                    raise
             if progress_callback:
                 progress_callback("transcribe_progress", seg.end)
 
@@ -257,6 +266,8 @@ def transcribe(
 
         return segments
     except Exception as e:
+        if callback_error is not None:
+            raise
         if selected_device == "cuda" or _looks_like_cuda_runtime_error(e):
             raise RuntimeError(_cuda_runtime_help(e, selected_device, selected_compute_type)) from e
         raise
